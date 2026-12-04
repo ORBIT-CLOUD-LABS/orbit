@@ -3,7 +3,7 @@
 - 근거: [flow.md](flow.md) (Phase2), [api.md](api.md) (API 목록·구현 상태), orbit-server `develop` 브랜치의 요청·응답 DTO, 공통 응답 형식([server#82](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/82), [server#83](https://github.com/ORBIT-CLOUD-LABS/orbit-server/pull/83))
 - 상태: 설계중 (v2)
 - 작성일: 2026-11-02
-- 수정일: 2026-11-03
+- 수정일: 2026-12-04 (CDN Edge 다운로드 차단·퍼지, #97)
 
 API별 요청·응답 형식을 정리한 문서다. API 목록과 구현 상태, 구현 Issue는 [api.md](api.md)에 둔다.
 
@@ -502,16 +502,21 @@ curl -X POST http://{ota-server}/api/v1/admin/artifacts \
 
 `GET {downloadUrl}` · CDN Edge가 처리 · 인증 헤더 없음 (**[Phase2]** URL 서명으로 검증)
 
-- 응답 `200`, `application/octet-stream`, 헤더 `X-Cache-Status: HIT | MISS`.
+- URL: `https://cdn.orbit-labs.space/<edge>/firmware/{model}/{version}/firmware.bin?md5=..&expires=..&kid=..` (**[Phase2]**)
+- 응답 `200`(Range면 `206`), `application/octet-stream`, 헤더 `X-Cache-Status: HIT | MISS`, `X-Edge-ID`.
 - 오류는 nginx 응답이며 위 공통 응답 형식(JSON)이 아니다. 상태 코드로만 판단한다.
+- 처리 순서는 flow.md ⑥, 차단은 flow.md "Edge 다운로드 차단과 퍼지"를 따른다.
 
 | HTTP | 상황 | 차량 동작 |
 |---|---|---|
-| 403 | **[Phase2]** URL 서명 불일치 | 매니페스트를 다시 요청 (1회) |
-| 410 | **[Phase2]** URL 만료 | 매니페스트를 다시 요청 (1회) |
+| 403 | **[Phase2]** URL 서명 불일치, 모르는 `kid` | 매니페스트를 다시 요청 (1회) |
+| 410 | **[Phase2]** URL 만료, 또는 다운로드 차단(캠페인 중지·파일 철회) | 매니페스트를 다시 요청 (1회) |
 | 404 | 파일 없음 | `DOWNLOAD_FAILED` |
+| 405 | GET·HEAD가 아닌 요청 | - |
 | 502, 504 | Edge → S3 오류 | 같은 Edge에 재시도 |
 | 연결 실패·타임아웃, 5xx 재시도 초과 | Edge 장애 | **[Phase2]** `fallbackUrls`의 다음 Edge |
+
+- 차단과 만료는 같은 `410`이라 차량은 구분하지 않는다. Edge 접근 로그의 `reason`(`revoked`, `expired`)으로 나눈다.
 
 ## 3. 대시보드 API
 
@@ -753,6 +758,63 @@ data: [{"vehicleId":"VH-0001","model":"MODEL-A", ... }]
 `GET /api/v1/dashboard/vehicles/{vehicleId}/events` · admin-token
 
 - `vehicle_event` 테이블 설계가 정해지지 않아 형식을 두지 않는다 ([server#24](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/24)).
+
+### 4.6 **[Phase2]** 파일 철회 — **[제안]**, 미구현
+
+`POST /api/v1/admin/artifacts/{artifactId}/revoke` · admin-token · 성공 `200`
+
+- 잘못된 펌웨어를 거둔다. 철회한 파일의 경로는 Edge 차단 목록에 들어가 `ACTIVE` 캠페인이 있어도 다운로드가 `410`이 된다 (flow.md "Edge 다운로드 차단과 퍼지").
+- 되돌리지 않는다. 고친 파일은 새 버전으로 등록한다.
+- 응답은 Origin 파일 상세(§1.3)와 같은 형식에 `revokedAt`을 더한다.
+- 오류: `404 ARTIFACT_NOT_FOUND`, `400 INVALID_INPUT`(`artifactId`가 숫자가 아님)
+
+### 4.7 **[Phase2]** Edge 캐시 퍼지 — **[제안]**, 미구현
+
+`POST /api/v1/admin/artifacts/{artifactId}/cache-purge` · admin-token · 성공 `201`
+
+- 서버는 퍼지 요청을 만들어 기록하고 바로 응답한다. 각 Edge Pod가 5초 안에 차단 목록(§4.8)의 `purges`를 보고 자기 캐시에서 지운다.
+- 퍼지는 캐시만 지운다. 다운로드를 막으려면 캠페인 중지나 철회로 차단이 걸려 있어야 한다.
+
+```json
+{
+  "isSuccess": true,
+  "code": "CREATED",
+  "message": "리소스를 생성했습니다.",
+  "data": {
+    "purgeId": 31,
+    "path": "/firmware/MODEL-A/1.1.0/firmware.bin",
+    "requestedAt": "2026-12-04T06:00:00Z"
+  },
+  "error": null
+}
+```
+
+- 오류: `404 ARTIFACT_NOT_FOUND`, `400 INVALID_INPUT`(`artifactId`가 숫자가 아님)
+
+### 4.8 **[Phase2]** CDN 차단 목록 (Edge 전용) — **[제안]**, 미구현
+
+`GET /api/v1/internal/cdn/blocklist` · `X-Cdn-Token` · 성공 `200`
+
+- Edge Pod가 5초마다 부른다. 관리자·차량 토큰으로는 부를 수 없다.
+- `blockedPaths`: `ACTIVE` 캠페인이 하나도 없는 파일과 철회한 파일의 경로.
+- `purges`: 최근 일정 기간(예: 1시간)의 퍼지 요청. Edge는 처리한 `id`를 기억해 한 번만 지운다.
+- `version`: 목록이 바뀔 때마다 오르는 값. Edge 로그에 남겨 Pod마다 같은 목록을 받았는지 본다.
+
+```json
+{
+  "isSuccess": true,
+  "code": "OK",
+  "message": "요청에 성공했습니다.",
+  "data": {
+    "version": 42,
+    "blockedPaths": ["/firmware/MODEL-A/1.1.0/firmware.bin"],
+    "purges": [{ "id": 31, "path": "/firmware/MODEL-A/1.1.0/firmware.bin" }]
+  },
+  "error": null
+}
+```
+
+- 오류: `401 UNAUTHORIZED`(`X-Cdn-Token` 없음·불일치)
 
 ## 5. 문서와 구현의 차이
 
