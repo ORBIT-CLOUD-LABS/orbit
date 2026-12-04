@@ -2,7 +2,7 @@
 
 - 상태: 설계중 (v2)
 - 작성일: 2026-10-28
-- 수정일: 2026-11-02 (펌웨어 서명 추가, #63)
+- 수정일: 2026-12-04 (CDN Edge 경로 방식, 다운로드 차단·퍼지, #97)
 - 핵심: **CDN Edge를 여러 개 두고, 차량 위치에서 가장 가까운 Edge에서 업데이트 파일을 받는다. 차량은 설치 전에 펌웨어 서명으로 파일의 진위를 확인한다.** 새로 추가되거나 바뀐 곳은 `[Phase2]`로 표시했다.
 
 ## 0. 등장 주체
@@ -10,29 +10,35 @@
 | 주체 | 역할 |
 |---|---|
 | 관리자 | **[Phase2] 펌웨어 서명(Vault)**, 업데이트 파일 등록, 캠페인 등록 |
-| OTA 서버 | 파일 메타데이터·캠페인·차량 상태 관리, 대상 판정, **[Phase2] 펌웨어 서명 검증(등록 시), 가까운 Edge 선택, URL 서명 발급**, 매니페스트 발급, SSE 전송 |
+| OTA 서버 | 파일 메타데이터·캠페인·차량 상태 관리, 대상 판정, **[Phase2] 펌웨어 서명 검증(등록 시), 가까운 Edge 선택, URL 서명 발급, Edge 차단 목록 제공**, 매니페스트 발급, SSE 전송 |
 | **[Phase2]** Vault | 펌웨어 서명 개인 키 보관과 서명 (Transit). 개인 키는 Vault 밖으로 나가지 않는다 |
 | Origin (**[Phase2] AWS S3**) | 업데이트 파일 원본 저장소. Edge가 MISS일 때 HTTPS로 가져간다 |
-| CDN Edge (nginx Pod) | **[Phase2] 지역별로 여러 개. URL 서명 검증.** 차량에 파일 배포, 캐시 미스면 Origin에서 가져옴 |
+| CDN Edge (nginx Pod) | **[Phase2] 지역별로 여러 개. URL 서명 검증, 다운로드 차단, 캐시 퍼지.** 차량에 파일 배포, 캐시 미스면 Origin에서 가져옴 |
 | 차량 | 등록, 주기적 체크인(**[Phase2] 위치 포함**), 다운로드·검증(**[Phase2] 펌웨어 서명, 다운그레이드 거부**)·설치, 결과 보고 |
 | 프론트엔드 | 대시보드 (스냅샷 + SSE), 파일 등록 화면(**[Phase2]** 서명 입력) |
 | DB (**[Phase2] AWS RDS for MySQL 8**) | 기존 테이블 (**[Phase2]** 위치·Edge·서명 컬럼 추가, §4) |
 
-### Edge 구성 (클러스터 안)
+### Edge 구성 (CDN 클러스터)
 
 ```text
-                         ┌─▶ cdn-edge-seoul   (NodePort 30081, 좌표 37.56, 126.97) ─┐
-차량 ──다운로드(가까운 곳)──┼─▶ cdn-edge-daejeon (NodePort 30082, 좌표 36.35, 127.38) ─┼─MISS(HTTPS)─▶ S3 버킷 (Origin)
-                         └─▶ cdn-edge-busan   (NodePort 30083, 좌표 35.18, 129.07) ─┘        ▲
-                                                                                        │ PutObject
-차량 ──체크인·매니페스트──▶ OTA 서버 Pod ───────────────────────────────────────────────────┘
+차량 ──다운로드──▶ cdn.orbit-labs.space/<edge>
+                   │  rp-core(TLS) → rp-cdn → CDN Main Traefik (장애면 CDN Sub)
+                   ├─ /seoul   ─▶ edge-seoul   (좌표 37.56, 126.97) ─┐
+                   ├─ /daejeon ─▶ edge-daejeon (좌표 36.35, 127.38) ─┼─MISS(HTTPS, S3 VPCE)─▶ S3 버킷 (Origin)
+                   └─ /busan   ─▶ edge-busan   (좌표 35.18, 129.07) ─┘                            ▲
+                                        │ 5초마다 차단 목록 조회                                     │ PutObject
+                                        ▼                                                        │
+차량 ──체크인·매니페스트──▶ OTA 서버 Pod (OTA 클러스터) ─────────────────────────────────────────────┘
                                 │
                                 └──▶ RDS (MySQL 8)
 ```
 
-- Edge 하나 = nginx Deployment 하나 + Service 하나. Edge마다 고유 주소(`baseUrl`)와 대표 좌표를 가진다.
+- Edge 하나 = nginx Deployment 하나 + Service 하나. 세 Edge는 같은 이미지(orbit-cdn-edge)를 쓰고 Edge 이름(`EDGE_ID`)과 앞 경로(`EDGE_PATH`)만 다르다.
+- 주소는 `https://cdn.orbit-labs.space/<edge>` 하나에 경로로 나눈다. 앞 경로(`/seoul`)는 Edge nginx가 떼고, 서명 검증·캐시 키·Origin 요청에는 뗀 경로(`/firmware/...`)를 쓴다.
+- CDN Main과 CDN Sub 클러스터에 같은 Edge를 둔다. Main이 응답하지 않으면 rp-cdn이 Sub로 보낸다.
 - Edge Deployment 안의 Pod 여러 개는 같은 Edge로 본다. Pod 장애는 k8s readiness가 처리하고, OTA 서버는 Edge 단위로만 선택한다.
-- 같은 클러스터 안이라 실제 네트워크 거리 차이는 없다. **위치 기반 선택 로직과 Edge 장애 시 전환을 검증하는 모사 구성이다.**
+- 캐시는 Pod마다 따로 둔다(emptyDir). 지금은 Edge마다 Pod 1개다. Pod를 늘릴 때 같은 파일을 Pod마다 Origin에서 받지 않도록 Pod 간 캐시 나눔(consistent hash 샤딩)을 정한다 (#72).
+- 세 Edge가 같은 클러스터에 있어 실제 네트워크 거리 차이는 없다. **위치 기반 선택 로직과 Edge 장애 시 전환을 검증하는 모사 구성이다.**
 
 ### Edge 목록 (사전 정의)
 
@@ -43,22 +49,22 @@ orbit:
   cdn:
     default-edge-id: edge-seoul      # 위치를 모를 때 쓰는 Edge
     fallback-count: 2                # fallbackUrls 개수
-    location-max-age: 10m            # 이보다 오래된 위치는 쓰지 않음
+    location-max-age: 30m            # 이보다 오래된 위치는 쓰지 않음
     signed-url-ttl: 1h               # URL 서명 유효 기간 (URL 서명 비밀 값은 ConfigMap이 아닌 Secret, §5)
     edges:
       - id: edge-seoul
         name: 서울
-        base-url: http://192.168.100.102:30081
+        base-url: https://cdn.orbit-labs.space/seoul
         latitude: 37.5665
         longitude: 126.9780
       - id: edge-daejeon
         name: 대전
-        base-url: http://192.168.100.102:30082
+        base-url: https://cdn.orbit-labs.space/daejeon
         latitude: 36.3504
         longitude: 127.3845
       - id: edge-busan
         name: 부산
-        base-url: http://192.168.100.102:30083
+        base-url: https://cdn.orbit-labs.space/busan
         latitude: 35.1796
         longitude: 129.0756
   signing:
@@ -67,7 +73,7 @@ orbit:
 ```
 
 - 서버는 시작할 때 목록을 읽어 메모리에 둔다. `id` 중복, 좌표 범위(`-90~90`, `-180~180`), `default-edge-id`가 목록에 없음 → **서버 기동 실패**로 잘못된 설정을 바로 드러낸다.
-- Edge 추가·삭제·좌표 변경은 orbit-gitops의 ConfigMap과 Edge Deployment/Service를 함께 고쳐 배포한다 (서버 재시작으로 반영).
+- Edge 추가·삭제·좌표 변경은 orbit-gitops의 서버 설정(`ota/base`)과 Edge Deployment·Service·Ingress(`cdn/base`)를 함께 고쳐 배포한다 (서버 재시작으로 반영).
 - 운영 중 특정 Edge를 빼는 것은 설정 변경이 아니라 헬스체크(§2 ⑤ 아래)가 처리한다. Edge Deployment를 0으로 줄이면 헬스체크 실패로 자동으로 빠진다.
 
 ### [Phase2] AWS 저장소
@@ -76,12 +82,13 @@ orbit:
 |---|---|
 | Origin | S3 버킷 1개 (비공개). 객체 키 `firmware/{model}/{version}/firmware.bin` |
 | S3 쓰기 | OTA 서버만. `s3:PutObject` 권한만 가진 IAM 자격 증명 |
-| S3 읽기 | Edge만. 버킷 정책으로 Edge가 나가는 IP(`aws:SourceIp`)에만 `s3:GetObject` 허용 |
+| S3 읽기 | Edge만. 버킷 정책으로 S3 인터페이스 엔드포인트(VPCE)를 거친 요청에만 `firmware/*`의 `s3:GetObject` 허용 |
 | DB | RDS for MySQL 8. 스키마·쿼리는 그대로 두고 `DB_URL`만 RDS 엔드포인트로 바꾼다 |
 | 자격 증명 | IAM 키, DB 비밀번호는 코드·ConfigMap에 두지 않는다 (Secret 또는 Vault, §7) |
 
 - 서버는 NFS에 쓰지 않는다. 기존 NFS·Origin nginx Pod는 쓰지 않는다.
-- Edge가 S3를 직접 Origin으로 쓰므로 S3 요청에 서명(SigV4)을 붙이지 않는다. 그래서 버킷 정책의 IP 제한으로 Edge만 읽게 한다.
+- Edge가 S3를 직접 Origin으로 쓰므로 S3 요청에 서명(SigV4)을 붙이지 않는다. 그래서 버킷 정책의 VPCE 제한으로 Edge만 읽게 한다.
+- Edge는 서버와 같은 VPCE 엔드포인트에 path-style(`/{bucket}/firmware/...`)로 붙는다.
 - Edge 캐시가 S3 요청 수와 S3 → 인터넷 전송량(비용)을 줄인다. 캐시 효과 측정은 기존 CDN 실험과 같은 방식으로 한다.
 
 ### [Phase2] 펌웨어 서명
@@ -481,9 +488,10 @@ stateDiagram-v2
 | SSE | `Bearer {admin-token}`, fetch 기반 SSE |
 | 관리자 → Vault | **[Phase2]** 팀원 개인 계정(정책 `firmware-signer`, `transit/sign/firmware-signing`만 허용). 짧은 TTL 토큰. 관리자 토큰과 같은 곳에 저장하지 않음 |
 | 펌웨어 진위 | **[Phase2]** 펌웨어 서명 (Ed25519). 서버는 등록 때, 차량은 설치 전에 공개 키로 검증 (§0 펌웨어 서명) |
-| 차량 → CDN Edge | **[Phase2]** URL 서명 (`md5`, `expires`). OTA 서버가 발급하고 Edge가 nginx `secure_link`로 검증. 모든 Edge와 OTA 서버가 같은 비밀 값을 쓰며, 비밀 값은 Vault → k8s Secret으로 주입 (ConfigMap에 두지 않음) |
+| 차량 → CDN Edge | **[Phase2]** URL 서명 (`md5`, `expires`, `kid`). OTA 서버가 발급하고 Edge가 nginx `secure_link`로 검증. 모든 Edge와 OTA 서버가 같은 비밀 값을 쓰며, 비밀 값은 Vault → k8s Secret으로 주입 (ConfigMap에 두지 않음). Edge는 `kid`로 비밀 값을 고른다 |
 | OTA 서버 → S3 | IAM 자격 증명 (`s3:PutObject`, 해당 버킷의 `firmware/*`만) |
-| Edge → S3 | 자격 증명 없음. 버킷 정책 `aws:SourceIp`로 Edge 출구 IP만 `s3:GetObject` 허용 |
+| Edge → S3 | 자격 증명 없음. 버킷 정책이 S3 VPCE를 거친 `firmware/*` 읽기만 허용 |
+| Edge → OTA 서버 (차단 목록) | **[Phase2]** `X-Cdn-Token` 헤더. 값은 Vault에 두고 서버와 Edge가 각각 k8s Secret으로 받는다 |
 | OTA 서버 → RDS | DB 사용자·비밀번호. RDS 보안 그룹에서 서버 출구 IP만 3306 허용 |
 
 ## 6. 용어 구분
