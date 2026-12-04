@@ -158,6 +158,7 @@ sequenceDiagram
     participant F as 대시보드
 
     Note over S: [P2] 기동 시 설정의 Edge 목록 로드, 주기적 헬스체크
+    Note over E,S: [P2] Edge는 5초마다 서버에서 차단 목록을 받아 둔다
     Admin->>K: [P2] 펌웨어 서명 (transit/sign, 개인 계정)
     K-->>Admin: signature, keyId
     Admin->>S: ① 파일 등록 (POST /admin/artifacts, [P2] signature, keyId)
@@ -179,11 +180,11 @@ sequenceDiagram
     V->>S: ⑤ 매니페스트 요청
     S->>S: [P2] 차량 위치 → 가까운 정상 Edge 순으로 정렬
     S->>DB: [P2] vehicle_state.assigned_edge_id 기록
-    S->>S: [P2] URL마다 서명(md5, expires) 생성
+    S->>S: [P2] URL마다 서명(md5, expires, kid) 생성
     S-->>V: downloadUrl(가장 가까운 Edge), [P2] fallbackUrls, urlExpiresAt, signature, keyId
 
-    V->>E: ⑥ GET downloadUrl?md5=..&expires=..
-    E->>E: [P2] URL 서명·만료 검증 (실패면 403 / 410)
+    V->>E: ⑥ GET downloadUrl?md5=..&expires=..&kid=..
+    E->>E: [P2] 차단 목록·URL 서명·만료 검증 (차단 410, 서명 403, 만료 410)
     alt 캐시 HIT
         E-->>V: 파일 (X-Cache-Status: HIT)
     else 캐시 MISS
@@ -345,51 +346,96 @@ sequenceDiagram
 
 ### ⑥ 업데이트 파일 다운로드 (차량 → Edge)
 
-`GET {downloadUrl}` · OTA 서버 API 아님 · 인증 헤더 없음, **[Phase2]** URL 서명(`md5`, `expires`)으로 검증
+`GET {downloadUrl}` · OTA 서버 API 아님 · 인증 헤더 없음, **[Phase2]** URL 서명(`md5`, `expires`, `kid`)으로 검증
 
-- 응답 `application/octet-stream`, 헤더 `X-Cache-Status: HIT | MISS`.
-- **[Phase2] Edge의 URL 서명 검증** (nginx `secure_link`)
-  1. URL의 `expires`, 경로, 자기가 가진 비밀 값으로 MD5를 다시 계산해 `md5`와 비교한다. 다르면 `403`.
-  2. `expires`가 지났으면 `410`.
-  3. 둘 다 통과해야 캐시를 본다. 캐시 HIT여도 서명이 틀리면 받을 수 없다.
-  - OTA 서버나 DB에 묻지 않고 비밀 값과 계산만으로 끝난다. 서버가 잠깐 죽어도 이미 발급된 URL로는 다운로드된다.
-  - 만료는 요청을 시작할 때만 본다. 받는 도중 만료돼도 끊기지 않고, 만료 뒤의 이어받기(Range) 요청은 `410`이다.
+- 응답 `application/octet-stream`, 헤더 `X-Cache-Status: HIT | MISS`, `X-Edge-ID`.
+- `downloadUrl`은 `https://cdn.orbit-labs.space/<edge>/firmware/{model}/{version}/firmware.bin?md5=..&expires=..&kid=..` 형식이다. 서명에는 앞 경로(`/<edge>`)를 뺀 `/firmware/...` 경로를 쓴다.
+- **[Phase2] Edge의 처리 순서** (nginx)
+  1. 앞 경로를 뗀 경로가 `/firmware/`로 시작하지 않으면 `404`, GET·HEAD가 아니면 `405`.
+  2. 차단 목록에 있는 경로면 `410` (아래 "Edge 다운로드 차단과 퍼지"). 캐시와 서명보다 먼저 본다.
+  3. `kid`로 비밀 값을 고른다. 모르는 `kid`면 `403`.
+  4. URL의 `expires`, 경로, 고른 비밀 값으로 MD5를 다시 계산해 `md5`와 비교한다. 다르면 `403`.
+  5. `expires`가 지났으면 `410`.
+  6. 모두 통과해야 캐시를 본다. 캐시 HIT여도 차단·서명·만료에 걸리면 받을 수 없다.
+  - 서명 검증은 OTA 서버나 DB에 묻지 않고 비밀 값과 계산만으로 끝난다. 차단 목록도 Edge가 미리 받아 둔 것만 보므로, 서버가 잠깐 죽어도 이미 발급된 URL로는 다운로드된다.
+  - 만료와 차단은 요청을 시작할 때만 본다. 받는 도중 만료되거나 차단돼도 끊기지 않고, 그 뒤의 이어받기(Range) 요청은 `410`이다.
   - 차량이 누구인지, 파일 내용이 맞는지는 보지 않는다. 파일 무결성과 진위는 차량이 SHA-256과 **[Phase2]** 펌웨어 서명으로 확인한다(⑦).
+  - 차단과 만료는 같은 `410`이다. Edge 접근 로그의 `reason`(`revoked`, `expired`)으로 나눈다.
 
 ```nginx
-location /firmware/ {
-    secure_link     $arg_md5,$arg_expires;
-    secure_link_md5 "$secure_link_expires$uri $cdn_secret";   # $cdn_secret은 Secret에서 주입
+map $arg_kid $edge_secret {                  # kid로 비밀 값을 고른다. 모르는 kid는 빈 값
+    default "";
+    v2 "<지금 비밀 값>";
+    v1 "<이전 비밀 값>";                        # 교체 중에만 (§7)
+}
 
+location ~ ^/seoul(?<firmware_path>/firmware/.+)$ {   # 앞 경로(/seoul)를 떼어 둔다
+    # 차단 목록에 있으면 410 (Edge가 받아 둔 목록만 본다)
+    if ($edge_secret = "") { return 403; }  # 모르는 kid
+
+    secure_link     $arg_md5,$arg_expires;
+    secure_link_md5 "$secure_link_expires$firmware_path $edge_secret";
     if ($secure_link = "")  { return 403; }   # 서명 불일치
     if ($secure_link = "0") { return 410; }   # 만료
 
-    proxy_cache_key $uri;                      # 쿼리스트링(md5, expires) 제외
-    proxy_pass      https://{bucket}.s3.{region}.amazonaws.com$uri;   # S3에는 쿼리스트링을 넘기지 않음
+    proxy_cache_key $firmware_path;           # 앞 경로와 쿼리스트링(md5, expires, kid) 제외
+    proxy_pass      https://{VPCE 엔드포인트}/{bucket}$firmware_path;   # path-style, 쿼리스트링은 넘기지 않음
 }
 ```
 
 - **[Phase2]** 캐시 키에 쿼리스트링을 넣으면 요청마다 `md5`·`expires`가 달라 캐시 항목이 따로 생긴다(적중률 0, S3 요청 증가). 반드시 경로만 키로 쓴다.
-- Edge는 Pod별 `proxy_cache`를 쓰고, MISS면 S3에서 받아 저장한 뒤 응답한다. Edge끼리 캐시를 공유하지 않는다.
+- Edge는 Pod별 `proxy_cache`를 쓰고, MISS면 S3에서 받아 저장한 뒤 응답한다. 같은 파일을 동시에 받으면 한 요청만 S3로 간다(`proxy_cache_lock`). Edge끼리 캐시를 공유하지 않는다.
+- 첫 요청이 Range여도 파일 전체를 캐시한 뒤 요청한 범위만 준다.
 - **[Phase2] Edge → S3 설정**
-  - `proxy_pass https://{bucket}.s3.{region}.amazonaws.com$uri;`, `proxy_set_header Host {bucket}.s3.{region}.amazonaws.com;`, `proxy_ssl_server_name on;`
-  - `/firmware/...` 경로를 그대로 S3 키로 넘긴다. 서명 쿼리스트링은 넘기지 않는다.
+  - 서버와 같은 S3 VPCE 엔드포인트에 path-style(`/{bucket}/firmware/...`)로 붙는다. `Host`와 TLS 이름은 엔드포인트 이름이고, 인증서를 검증한다.
+  - 서명 쿼리스트링은 넘기지 않는다. S3 요청에 SigV4를 붙이지 않는다 (§0 AWS 저장소).
   - `x-amz-*` 응답 헤더는 차량에 내려보내지 않는다 (`proxy_hide_header`).
   - S3는 `ListBucket` 권한이 없으면 없는 객체에 `404` 대신 `403`을 준다. Edge가 S3의 `403`을 `404`로 바꿔 응답한다 (`proxy_intercept_errors`).
   - 오류 응답은 캐시하지 않는다 (`200`만 `proxy_cache_valid`).
 
 | HTTP | 상황 | 차량 동작 |
 |---|---|---|
-| 403 | **[Phase2]** 서명 불일치 (Edge가 S3에 가기 전에 응답) | 매니페스트를 다시 요청해 새 URL로 재시도 (다른 Edge도 같으므로 전환하지 않음) |
-| 410 | **[Phase2]** URL 만료 | 매니페스트를 다시 요청해 새 URL로 재시도 |
+| 403 | **[Phase2]** 서명 불일치, 모르는 `kid` (Edge가 S3에 가기 전에 응답) | 매니페스트를 다시 요청해 새 URL로 재시도 (다른 Edge도 같으므로 전환하지 않음) |
+| 410 | **[Phase2]** URL 만료, 또는 다운로드 차단(캠페인 중지·파일 철회) | 매니페스트를 다시 요청해 새 URL로 재시도. 캠페인이 멈췄으면 서버가 매니페스트를 주지 않는다 |
 | 404 | S3에도 파일 없음 | 실패 처리, 다음 체크인에 `DOWNLOAD_FAILED` (다른 Edge도 같으므로 전환하지 않음) |
 | 502, 504 | Edge → S3 오류 | 같은 Edge에 재시도 |
 | 연결 실패·타임아웃, 5xx 재시도 초과 | Edge 장애 | **[Phase2]** `fallbackUrls`의 다음 Edge로 전환 |
 
 - 모든 URL이 실패하면 매니페스트를 다시 요청한다(서버가 그 사이 장애 Edge를 뺐을 수 있음). 그래도 실패하면 `DOWNLOAD_FAILED`.
-- **[Phase2]** `403`/`410`으로 매니페스트를 다시 받은 뒤에도 같은 오류면 재요청을 반복하지 않고 `DOWNLOAD_FAILED`로 끝낸다 (비밀 값 불일치 같은 설정 오류).
+- **[Phase2]** `403`/`410`으로 매니페스트를 다시 받은 뒤에도 같은 오류면 재요청을 반복하지 않고 `DOWNLOAD_FAILED`로 끝낸다 (비밀 값 불일치 같은 설정 오류, 캠페인은 ACTIVE인데 파일이 철회된 경우).
 - **[Phase2]** 다운로드를 시작하기 전에 `urlExpiresAt`이 지났으면 매니페스트를 먼저 다시 요청한다.
 - 실제로 받은 Edge의 `edgeId`를 기억해 결과 보고 때 보낸다.
+
+### [Phase2] Edge 다운로드 차단과 퍼지 (OTA 서버 ↔ Edge, 차량 API 아님)
+
+이미 발급한 URL은 만료(최대 `signed-url-ttl`)까지 유효하다. 캠페인을 멈추거나 잘못된 파일을 거둘 때는 Edge가 그 경로를 막고(차단), 필요하면 캐시에서도 지운다(퍼지).
+
+**차단 조건** — 차단 목록에는 펌웨어 경로가 들어가고, 서버가 DB로 계산한다.
+
+| 경로가 차단되는 조건 | 풀리는 조건 |
+|---|---|
+| 이 파일을 쓰는 캠페인 중 `ACTIVE`가 하나도 없음 (수동 중지, 자동 중단 모두) | `ACTIVE` 캠페인이 다시 생기면 |
+| 관리자가 파일을 철회함 (잘못된 펌웨어) | 풀지 않는다. 고친 파일은 새 버전 경로로 올린다 |
+
+- 차단은 경로 단위다. 같은 파일을 쓰는 다른 `ACTIVE` 캠페인이 있으면 캠페인 중지로는 막지 않는다. 철회는 그 캠페인까지 막는다.
+
+**목록 전달** — Edge가 서버에서 당겨 온다.
+
+1. 각 Edge Pod가 5초마다 `GET /api/v1/internal/cdn/blocklist`(`X-Cdn-Token`)를 부른다.
+2. 응답(`version`, `blockedPaths`, `purges`)을 Pod의 공유 메모리에 담는다. 다운로드 요청은 공유 메모리만 보므로 요청마다 서버를 부르지 않는다.
+3. 서버를 부르지 못하면 마지막으로 받은 목록을 그대로 쓴다. 처음 뜬 Pod가 목록을 받기 전에는 차단 없이 동작한다.
+
+- 서버는 OTA 클러스터에, Edge Pod는 CDN 클러스터 둘에 있어 서버가 Pod에 직접 보낼 수 없다. 당겨 오면 Main·Sub와 새로 뜬 Pod가 모두 5초 안에 같은 목록을 갖는다.
+- 반영 시간은 길어야 5초 + 요청 시간이다. 이미 받고 있는 전송은 끊지 않는다.
+
+**퍼지** — 캐시에서 파일을 지운다.
+
+1. 관리자가 `POST /api/v1/admin/artifacts/{artifactId}/cache-purge`를 부르면 서버가 퍼지 요청(id, 경로, 시각)을 기록한다.
+2. 각 Edge Pod는 목록의 `purges`에서 아직 처리하지 않은 id를 찾아 자기 캐시에서 그 경로를 지운다. 결과(`purged`, `not_found`, `failed`)는 Edge 로그에 남긴다.
+3. 서버는 퍼지 요청을 일정 기간(예: 1시간) 목록에 남긴다. 그 뒤에 뜬 Pod는 빈 캐시로 시작하므로 영향이 없다.
+
+- 퍼지를 쓰는 경우: 캐시에 깨진 파일이 들어감, S3에서 같은 경로의 파일을 덮어씀, 철회한 파일을 디스크에서도 지워야 함.
+- 퍼지만으로는 다운로드를 막지 못한다(다음 요청이 MISS로 다시 받는다). 막으려면 차단이 함께 걸려 있어야 한다.
 
 ### ⑦ 검증 · 설치 (차량)
 
@@ -510,11 +556,11 @@ stateDiagram-v2
 | | URL 서명 | 펌웨어 서명 |
 |---|---|---|
 | 목적 | 이 다운로드를 OTA 서버가 허락했는지 | 이 파일을 정당한 발행자가 만들었는지 |
-| 값 | `md5`, `expires` (쿼리스트링) | `signature`, `keyId` (매니페스트) |
+| 값 | `md5`, `expires`, `kid` (쿼리스트링) | `signature`, `keyId` (매니페스트) |
 | 만드는 주체 | OTA 서버 | 팀원 (Vault) |
 | 만드는 때 | 매니페스트 요청마다 | 파일 등록 전 한 번 |
 | 만료 | `signed-url-ttl` (1시간) | 없음 (공개 키가 있는 동안 유효) |
-| 비밀 값 | 공유 비밀 값 (서버·Edge 동일) | 개인 키(Vault) / 공개 키(서버·차량) |
+| 비밀 값 | 공유 비밀 값 (서버·Edge 동일, `kid`로 구분) | 개인 키(Vault) / 공개 키(서버·차량) |
 | 검증 | CDN Edge (nginx `secure_link`) | OTA 서버(등록 시), 차량(설치 전) |
 
 ## 7. 협의 필요 항목
@@ -525,11 +571,12 @@ stateDiagram-v2
 | Edge 개수·이름·대표 좌표 | 서울·대전·부산 3개 (제안). 확정하면 §0 설정 예시와 orbit-gitops를 함께 고친다 |
 | 헬스체크 주기·실패 기준 | 10초, 연속 3회 실패 |
 | `fallback-count` | 2 |
-| `location-max-age` | 10분 |
+| `location-max-age` | 30분 (서버 기본값) |
 | `default-edge-id` | `edge-seoul` |
 | 거리 계산 방식 | Haversine. 도로 거리·네트워크 지연은 보지 않는다 |
 | Edge 부하 고려 여부 | Phase2는 거리만 본다. 한 Edge 몰림은 Edge replica·HPA로 대응 |
 | URL 서명 유효 기간 (`signed-url-ttl`) | 1시간. 재시도와 fallback까지 포함해 다운로드가 끝날 시간보다 길게 |
-| URL 서명 비밀 값 교체 | 교체하는 동안 Edge가 이전 값과 새 값을 모두 허용하고, 서버를 새 값으로 바꾼 뒤 이전 값을 뺀다. 구체 절차는 협의 |
+| URL 서명 비밀 값 교체 | ① Edge에 새 키를 지금 키로, 앞 키를 이전 키로 두고 배포 ② 서버를 새 키로 바꿈 ③ 앞 키로 서명한 URL이 모두 만료되면(`signed-url-ttl`) Edge의 이전 키를 뺀다 |
+| 다운로드 차단 반영 시간 | 5초 (Edge의 차단 목록 조회 주기) |
 | 펌웨어 서명 권한 범위 | 팀원 전원 (개인 Vault 계정). 실제 운영이라면 소수로 제한하고 등록 권한과 분리 |
 | 서명·업로드 스크립트 위치 | orbit-server 레포 `scripts/` (등록 API와 형식을 함께 관리) |
