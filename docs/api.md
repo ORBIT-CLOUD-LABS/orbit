@@ -3,7 +3,7 @@
 - 근거: [flow.md](flow.md) (Phase2, 펌웨어 서명은 #63), Notion `API 설계` 데이터베이스
 - 상태: 설계중 (v2)
 - 작성일: 2026-10-10
-- 수정일: 2026-11-02
+- 수정일: 2026-12-04 (CDN Edge 다운로드 차단·퍼지, #97)
 - 구현 추적: [orbit-server#25](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/25)
 
 orbit-server가 구현할 API를 한 곳에 모은 목록이다. API별 요청·응답 형식은 [api-spec.md](api-spec.md)에, 처리 순서는 flow.md의 각 단계에 있다.
@@ -35,7 +35,7 @@ OTA 흐름에 반드시 필요한 API. 표의 순서는 데이터가 생기는 �
 | ⑧ | **[Phase2]** CDN Edge 상태 | GET | `/api/v1/dashboard/cdn-edges` | admin-token | 200 | 미구현 | 생성 예정 |
 
 - ⑥ 업데이트 파일 다운로드(`GET {downloadUrl}`)는 CDN Edge가 처리하며 OTA 서버 API가 아니다. OTA 서버는 ⑤에서 가장 가까운 Edge의 URL(URL 서명 `md5`, `expires` 포함)과 `fallbackUrls`를 만든다.
-  - Edge는 URL 서명 불일치면 `403`, 만료면 `410`을 준다. 서버 API 오류는 아니지만 차량이 매니페스트를 다시 요청하는 원인이 된다 (flow.md ⑥).
+  - Edge는 URL 서명 불일치·모르는 `kid`면 `403`, 만료·다운로드 차단이면 `410`을 준다. 서버 API 오류는 아니지만 차량이 매니페스트를 다시 요청하는 원인이 된다 (flow.md ⑥).
 - **[Phase2]** 펌웨어 서명(`signature`, `keyId`)은 관리자가 Vault로 등록 전에 만든다. OTA 서버는 서명하지 않고 등록 때 검증만 하며, 차량은 설치 전에 다시 검증한다 (flow.md §0 펌웨어 서명, ⑦).
 - 업데이트 결과 보고는 별도 API 없이 체크인의 `lastUpdate`로 받는다.
 - CDN Edge 상태 응답: Edge별 `edgeId`, `name`, `latitude`, `longitude`, `healthy`(요청을 받은 Pod 기준), 배정 차량 수(`vehicle_state.assigned_edge_id` 기준), 캠페인별 다운로드 성공·실패 수(`update_result.edge_id` 기준).
@@ -103,6 +103,9 @@ API 경로와 인증은 그대로이고 요청·응답 필드만 바뀐다. 상�
 | Origin 파일 상세 | GET | `/api/v1/admin/artifacts/{artifactId}` | 해시·경로, **[Phase2]** `keyId` | Phase2 변경 | [server#22](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/22) |
 | 차량 상세 | GET | `/api/v1/dashboard/vehicles/{vehicleId}` | 상세 + 마지막 업데이트 결과, **[Phase2]** 위치·배정 Edge·다운로드 Edge | 미구현 | [server#23](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/23) |
 | 차량 업데이트 이력 | GET | `/api/v1/dashboard/vehicles/{vehicleId}/events` | `vehicle_event` 테이블 필요 | 미구현 | [server#24](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/24) |
+| **[Phase2]** 파일 철회 | POST | `/api/v1/admin/artifacts/{artifactId}/revoke` | 잘못된 펌웨어를 거둠, 경로를 Edge 차단 목록에 넣음 | 미구현 | 생성 예정 |
+| **[Phase2]** Edge 캐시 퍼지 | POST | `/api/v1/admin/artifacts/{artifactId}/cache-purge` | 퍼지 요청 기록, Edge Pod가 차단 목록으로 받아 지움 | 미구현 | 생성 예정 |
+| **[Phase2]** CDN 차단 목록 | GET | `/api/v1/internal/cdn/blocklist` | Edge 전용(`X-Cdn-Token`), 차단 경로와 퍼지 요청 | 미구현 | 생성 예정 |
 
 헬스체크(`GET /actuator/health`)는 orbit-server 기초 설정([server#5](https://github.com/ORBIT-CLOUD-LABS/orbit-server/issues/5))에서 구성했으므로 이 목록에서 제외한다.
 
