@@ -46,7 +46,7 @@ AWS (관리형): S3 (펌웨어 Origin), RDS (DB) — flow.md 기준, §5 참고
 | 서비스 | 배치 | 권장 리소스 | 상태 |
 |---|---|---|---|
 | OTA 서버 등 앱 | 워커 3대 | - | 계획 |
-| CDN Edge (nginx) | 워커 3대 | - | 계획 ([flow.md](flow.md) §0) |
+| CDN Edge (nginx) | CDN Main·Sub 클러스터 | Edge Pod당 0.1 CPU / 128Mi 요청, 캐시 emptyDir | 서울 Edge부터 배포 ([flow.md](flow.md) §0) |
 | 프론트엔드 대시보드 | 워커 3대 | - | 계획 ([flow.md](flow.md) §8) |
 | Argo CD | 클러스터 | 1 CPU / 2Gi | 계획 |
 | Cilium (Hubble 포함) | DaemonSet, 모든 노드 | 0.5 CPU / 512Mi (노드당) | 계획 |
@@ -116,7 +116,7 @@ AWS (관리형): S3 (펌웨어 Origin), RDS (DB) — flow.md 기준, §5 참고
 - 내부 입구: `10.0.0.201:443`에서 서비스 이름을 보고 각 모니터링 VM 포트로 넘기는 리버스 프록시다. 모니터링 화면은 공개하지 않는다. 설정과 확인 방법은 `orbit-infrastructure` `docs/reverse-proxy.md`.
 - 공개 입구(계획): 클러스터 앱(`ota`, `manager`)만 Cloudflare를 거쳐 받는다. 내부 서비스 이름은 공개 입구에서 응답하지 않는다.
 - 클러스터로 보낼 때는 내부·공개 입구 모두 클러스터 입구 하나로만 넘긴다 (2절 "k8s 위에서 도는 것").
-- 펌웨어를 배포하는 CDN Edge nginx와는 다르다. Edge는 k8s 안의 Pod다 ([flow.md](flow.md) §0).
+- 펌웨어를 배포하는 CDN Edge nginx와는 다르다. Edge는 CDN 클러스터 안의 Pod다 ([flow.md](flow.md) §0).
 - 같은 호스트에 NAT 게이트웨이(iptables)가 있다 (적용 완료).
 
 ## 6. 부하 발생기
