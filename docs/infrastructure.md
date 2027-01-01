@@ -1,161 +1,195 @@
 # 인프라 구성 (Phase2)
 
-- 근거: Notion `서버 별 노드 구성 및 정보`
+- 근거: orbit-infrastructure `ansible/inventory`, `docs/`, `aws/terraform/`, orbit-gitops `main`
 - 작성일: 2026-10-28
+- 수정일: 2027-01-01 (클러스터 4개 구성 반영)
+- 2026-12-28 서버 반납 전까지 운영한 구성이다.
+
+값을 바꾸는 곳은 orbit-infrastructure(호스트, VM, 네트워크)와 orbit-gitops(클러스터 안)다. 이 문서는 전체를 한 번에 보는 용도이고, 설치와 운영 절차는 각 저장소의 `docs/`에 있다.
 
 ## 1. 전체 배치
 
 ```text
-                       인터넷
-                         │
-          ┌──────────────┴──────────────┐
-          │ astra (게이트웨이·모니터링 호스트) │  10.0.0.201
-          │  - NAT (iptables)            │
-          │  - nginx (*.orbit-labs.space)│
-          │  - Vault                     │
-          │  - VM: efk / lgtm / wazuh    │
-          └──────────────┬──────────────┘
-                         │ 내부망 10.0.0.0/24
-     ┌──────────┬────────┼─────────┬──────────┐
-  polaris      sol      terra     luna        io
-  control     worker1  worker2   worker3   부하 발생기
-  plane      └──────── k8s 워커 (앱) ──────┘
-
-AWS (관리형): S3 (펌웨어 Origin), RDS (DB) — flow.md 기준, §5 참고
+        인터넷 / io (부하 발생기)                         AWS (ap-northeast-2)
+                  │                                     S3, RDS (사설 서브넷)
+                  │ 바깥 10.10.10.0/24                          │
+        ┌─────────┴─────────┐        Site-to-Site VPN          │
+        │  fw-1  ⇄  fw-2    ├──────────────────────────────────┘
+        └─────────┬─────────┘
+                  │ 10.10.0.0/16
+        ┌─────────┴─────────┐
+        │ rp-core-1 ⇄ -2    │  TLS 종료, 도메인별 분기 ──▶ 관측 화면 (log, metric, secure)
+        └────┬─────────┬────┘
+   ┌─────────┴───┐ ┌───┴─────────┐
+   │ rp-ota ⇄    │ │ rp-cdn ⇄    │  Main 우선, 장애면 Sub
+   └──┬───────┬──┘ └──┬───────┬──┘
+   OTA Main OTA Sub CDN Main CDN Sub     k3s 클러스터 4개 (server 3대씩)
 ```
 
-- k3s 클러스터: control plane `polaris` 1대 + worker `sol`, `terra`, `luna` 3대.
-- 배포판: k3s (`v1.35.9+k3s1`, Cilium CNI, 설치는 `orbit-infrastructure/ansible/roles/k3s`). 이 문서의 "k8s"는 일반 명칭이며, kubeadm 클러스터가 아니다.
-- `lgtm` VM은 이름과 달리 LGTM 전체 스택이 아니다. Prometheus·Grafana·Alertmanager만 운영하고, 로그는 `efk`(Elasticsearch)로 보낸다. 이름은 Ansible로 이미 생성한 VM 이름을 그대로 쓴다.
-- `astra`는 클러스터 밖에 두고 게이트웨이(NAT, nginx), Vault, 모니터링 VM을 맡는다.
-- `io`는 부하 발생기 전용. 클러스터에 넣지 않는다.
+- 물리 호스트 6대 위에 VM 24대를 둔다. 앱은 모두 k3s 클러스터 4개 안에서 돈다.
+- OTA와 CDN을 클러스터로 나누고, 각각 Main과 Sub를 둔다. 평소 요청은 Main이 받고, Sub는 떠 있는 상태로 대기한다(warm standby).
+- `fw`, `rp-core`, `rp-ota`, `rp-cdn`은 2대씩이며 keepalived VIP로 한 대가 멈춰도 나머지 한 대가 이어받는다.
+- 배포판은 k3s `v1.35.9+k3s1`, CNI는 Cilium `1.20.4`다. 이 문서의 "k8s"는 일반 명칭이며 kubeadm 클러스터가 아니다.
+- 역할별 Ansible role과 적용 순서는 `orbit-infrastructure` `docs/`에 있다.
 
-## 2. k8s 노드 스펙
+### 물리 호스트
 
-| 역할 | 호스트 | 기종 | CPU | RAM | 저장장치 | 내부망 IP |
+| 호스트 | 기종 | CPU | RAM | 저장장치 | 주소 | 올린 VM |
 |---|---|---|---|---|---|---|
-| Control Plane | `polaris` | ODROID-M1S | RK3566 (Cortex-A55 4C/4T) | 8 GB | eMMC 64 GB (OS), NVMe WD SN530 256 GB (데이터) | `10.0.0.200` |
-| Worker1 | `sol` | 갤럭시북2 550XED | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.0.0.202` |
-| Worker2 | `terra` | 갤럭시북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.0.0.203` |
-| Worker3 | `luna` | 갤럭시북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.0.0.204` |
+| `astra` | 삼성 데스크톱 | i5-12400 (6C/12T) | 66 GB | NVMe 500 GB (사용 가능 423 GB) | `10.10.0.200` | vault, fw 2, rp 6, secure |
+| `sol` | 노트북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.10.0.201` | OTA Main 3 |
+| `mercury` | 노트북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.10.0.202` | OTA Sub 3 |
+| `vesper` | 노트북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.10.0.203` | CDN Main 3 |
+| `terra` | 노트북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.10.0.204` | CDN Sub 3 |
+| `luna` | 노트북 | i5-1235U (10C/12T) | 32 GB | 210 GB | `10.10.0.205` | log, metric |
 
-- `polaris`는 ARM(aarch64)이고 워커 3대는 x86_64다. control plane에는 앱 Pod를 올리지 않으므로(`NoSchedule`) 앱 이미지는 amd64만 있어도 된다. 단, DaemonSet(node-exporter, Fluent Bit, Cilium)은 `polaris`에도 뜨므로 arm64 이미지가 필요하다.
+- NIC는 모두 1 Gbps다. 호스트를 넘는 전송은 이 속도를 넘지 못한다.
+- 클러스터 하나의 노드 3대가 같은 물리 호스트에 있다. 노드(VM) 장애는 클러스터 안에서 견디고, 물리 호스트 장애는 다른 클러스터로 전환해 견딘다.
+
+## 2. k8s 노드
+
+| 클러스터 | 노드 | vCPU | RAM | Disk | 주소 | Pod 대역 | Service 대역 |
+|---|---|---:|---:|---:|---|---|---|
+| `ota-main` | 3 | 4 | 8 GB | 50 GB | `10.10.41.1~3` | `10.41.0.0/16` | `10.141.0.0/16` |
+| `ota-sub` | 3 | 4 | 8 GB | 50 GB | `10.10.42.1~3` | `10.42.0.0/16` | `10.142.0.0/16` |
+| `cdn-main` | 3 | 4 | 8 GB | 50 GB | `10.10.51.1~3` | `10.51.0.0/16` | `10.151.0.0/16` |
+| `cdn-sub` | 3 | 4 | 8 GB | 50 GB | `10.10.52.1~3` | `10.52.0.0/16` | `10.152.0.0/16` |
+
+- vCPU, RAM, Disk는 노드 한 대의 값이다.
+- 노드 3대 모두 k3s server이고 내장 etcd를 쓴다. taint를 두지 않아 앱 Pod도 같은 노드에 뜬다. 한 대가 멈춰도 etcd 과반이 남는다.
+- Cluster Mesh로 연결하므로 Pod, Service 대역이 클러스터끼리 겹치지 않는다.
 
 ### k8s 위에서 도는 것
 
-| 서비스 | 배치 | 권장 리소스 | 상태 |
-|---|---|---|---|
-| OTA 서버 등 앱 | 워커 3대 | - | 계획 |
-| CDN Edge (nginx) | CDN Main·Sub 클러스터 | Edge Pod당 0.1 CPU / 128Mi 요청, 캐시 emptyDir | 서울 Edge부터 배포 ([flow.md](flow.md) §0) |
-| 프론트엔드 대시보드 | 워커 3대 | - | 계획 ([flow.md](flow.md) §8) |
-| Argo CD | 클러스터 | 1 CPU / 2Gi | 계획 |
-| Cilium (Hubble 포함) | DaemonSet, 모든 노드 | 0.5 CPU / 512Mi (노드당) | 계획 |
-| node-exporter | DaemonSet, 모든 노드 | 0.2 CPU / 128Mi (노드당) | 계획 |
-| Fluent Bit (수집) | DaemonSet, 모든 노드 | 0.1 CPU / 128Mi (노드당) | 계획 |
-| kube-state-metrics | 클러스터 | 0.2 CPU / 256Mi | 계획 |
-| 클러스터 입구 | 워커 3대 | - | 계획 (방식 미정: k3s Traefik 또는 Gateway API) |
+| 서비스 | 배치 | 복제본 |
+|---|---|---|
+| OTA 서버 | OTA Main, Sub | Main HPA 3~4, Sub HPA 1~4 (CPU 50%) |
+| 캠페인 대시보드 (orbit-visualization) | OTA Main, Sub | Main 2, Sub 1 |
+| CDN Edge (서울, 대전, 부산) | CDN Main, Sub | 지역마다 Main 2, Sub HPA 1~3 |
+| Traefik | 모든 클러스터 | 3 (NodePort 30080, 30443) |
+| Argo CD | 모든 클러스터 | 클러스터마다 하나, 자기 클러스터만 배포 |
+| External Secrets Operator | 모든 클러스터 | Vault KV → k8s Secret |
+| Cilium (Hubble 포함) | 모든 클러스터, DaemonSet | 노드마다 1 |
+| Fluent Bit (수집) | 모든 클러스터, DaemonSet | 노드마다 1 (요청 0.1 CPU / 128Mi) |
+| Prometheus agent, kube-state-metrics | 모든 클러스터 | namespace `monitoring` |
 
-- 클러스터로 들어오는 웹 요청(Argo CD, Hubble, 이후 `ota`·`manager` 등)은 클러스터 입구 하나만 거친다. 서비스마다 NodePort를 열어 밖에서 직접 받지 않는다.
-- 앱 외 DaemonSet만 노드당 약 0.8 CPU / 768Mi를 쓴다. `polaris`(4코어, 8 GB)는 control plane 구성요소와 이 DaemonSet을 함께 버텨야 한다.
+- CDN Edge Pod는 요청 250m / 512Mi, 한도 2 CPU / 1Gi이고 캐시는 emptyDir 6Gi다([flow.md](flow.md) §0).
+- 클러스터로 들어오는 웹 요청은 Traefik 하나만 거친다. 예외는 Hubble UI로, `ota-main`의 전용 NodePort로 받는다.
+- 이미지 태그, 복제본, 리소스 값의 원본은 orbit-gitops다.
 
-## 3. astra (게이트웨이·모니터링 호스트, 클러스터 밖)
+## 3. 모니터링 VM
 
-| 항목 | 값 |
-|---|---|
-| 기종 | 삼성 데스크톱 DM500TEA (보드 H670S1) |
-| CPU | i5-12400 (6C/12T) |
-| RAM | 66 GB (OS 기준 62 GiB) |
-| 저장장치 | NVMe 삼성 980 500 GB (루트 457G), 사용 가능 423 GB (VM 디스크 240 GB 할당 전) |
-| 내부망 IP | `10.0.0.201` (`br0`) — 내부망 게이트웨이 |
+| VM | 호스트 | 서비스 | vCPU | RAM | Disk | 주소 | 화면 |
+|---|---|---|---:|---:|---:|---|---|
+| `log` | `luna` | Elasticsearch, Kibana | 4 | 14 GB | 90 GB | `10.10.30.1` | `kibana.orbit-labs.space` |
+| `metric` | `luna` | Prometheus, Alertmanager, Grafana | 4 | 10 GB | 60 GB | `10.10.30.2` | `grafana.orbit-labs.space` |
+| `secure` | `astra` | Wazuh 매니저, 인덱서, 대시보드 | 4 | 12 GB | 60 GB | `10.10.30.3` | `wazuh.orbit-labs.space` |
 
-### 모니터링 VM
-
-| 용도 | VM | vCPU | RAM | Disk | IP |
-|---|---|---:|---:|---:|---|
-| Logs (EFK) | `efk` | 4 | 20 GB | 100 GB | `10.0.0.205` |
-| Metrics (Prometheus, Grafana) | `lgtm` | 4 | 14 GB | 80 GB | `10.0.0.206` |
-| Security (Wazuh) | `wazuh` | 4 | 14 GB | 60 GB | `10.0.0.207` |
-| **합계** | | **12** | **48 GB** | **240 GB** | |
-| astra 호스트 몫 | - | 공유 | 약 14 GB | 나머지 | `10.0.0.201` |
-
-- VM vCPU 합계(12)가 호스트 스레드(12)와 같다. 호스트 직접 서비스(nginx, Vault)와 CPU를 나눠 쓴다.
-- VM OS: Ubuntu 24.04 클라우드 이미지 (cloud-init), 계정 `orbit` (sudo 비밀번호, SSH는 키만).
-
-| VM | 서비스 | 권장 리소스 | 접근 주소 |
-|---|---|---|---|
-| `lgtm` | Prometheus | 2 CPU / 4Gi | `10.0.0.206` |
-| `lgtm` | Grafana | 1 CPU / 1Gi | `grafana.orbit-labs.space` → `10.0.0.206:3000` (astra nginx, 내부 전용) |
-| `lgtm` | Alertmanager | 0.5 CPU / 256Mi | `10.0.0.206` |
-| `efk` | Elasticsearch | 2 CPU / 8Gi (힙은 절반) | `10.0.0.205` |
-| `efk` | Kibana | 1 CPU / 2Gi | `kibana.orbit-labs.space` → `10.0.0.205:5601` (astra nginx, 내부 전용) |
-| `efk` | Fluent Bit (수신) | 0.5 CPU / 512Mi | `10.0.0.205` |
-| `wazuh` | Wazuh 매니저, 인덱서, 대시보드 | 4 CPU / 8Gi (공식 최소) | 대시보드 `wazuh-ui.orbit-labs.space` → `10.0.0.207:443` (astra nginx, 내부 전용) |
-
-- Wazuh agent는 모든 노드에 호스트 직접 설치한다 (계획).
+- 로그: 클러스터의 Fluent Bit이 Elasticsearch로 보낸다. 30일 보관, 힙 4 GB.
+- 메트릭: 클러스터의 Prometheus agent가 `metric`으로 보내고, 호스트와 VM의 node-exporter는 `metric`이 직접 수집한다. 5초 간격, 60일 또는 45 GB까지 보관한다. 경보는 Alertmanager가 Discord로 보낸다.
+- 보안: Wazuh agent와 node-exporter는 모든 호스트와 VM에 직접 설치한다.
+- 수집은 내부망 안에서 끝나며 방화벽을 거치지 않는다. 바깥 구역에 있는 `io`만 예외다.
 
 ## 4. Vault
 
 | 항목 | 값 |
 |---|---|
-| 배치 | astra 호스트 직접 |
-| 권장 리소스 | 1 CPU / 1Gi |
-| 접근 | 내부만 |
-| 상태 | 계획 |
+| 배치 | VM `vault` (`astra`), 1 vCPU / 2 GB / 20 GB |
+| 주소 | `https://vault.orbit-labs.space:8200` (`10.10.0.1`), 내부만 |
+| 저장 | 단일 노드 Raft. 스냅샷은 S3에 보관 |
+| 잠금 해제 | 시작할 때마다 수동. 키 5개 중 2개 필요 |
 
-- 보관 대상: AWS IAM 키(OTA 서버 → S3), RDS 비밀번호 ([flow.md](flow.md) §5, §7).
-
-## 5. nginx (게이트웨이)
-
-| 항목 | 값 |
+| 쓰는 곳 | 경로 |
 |---|---|
-| 배치 | astra 호스트 직접 |
-| 권장 리소스 | 0.5 CPU / 512Mi |
-| 접근 | 내부 입구: 서비스 이름 `wazuh-ui`, `kibana`, `grafana`.orbit-labs.space (팀원, Tailscale) |
-| 상태 | 내부 입구 적용 (orbit-infrastructure#34). 공개 입구는 계획 |
+| 앱 비밀값 (ESO가 읽음) | KV `orbit/k3s/*`: DB, S3, URL 서명, Edge 토큰 등 |
+| 인프라 비밀값 | KV `orbit/infra/*` |
+| 펌웨어 서명 | Transit `firmware-signing` ([flow.md](flow.md) §0) |
+| 서버 SSH 접속 | SSH CA. 팀원은 GitHub 로그인으로 짧은 기간의 인증서를 발급받는다 |
 
-- 내부 입구: `10.0.0.201:443`에서 서비스 이름을 보고 각 모니터링 VM 포트로 넘기는 리버스 프록시다. 모니터링 화면은 공개하지 않는다. 설정과 확인 방법은 `orbit-infrastructure` `docs/reverse-proxy.md`.
-- 공개 입구(계획): 클러스터 앱(`ota`, `manager`)만 Cloudflare를 거쳐 받는다. 내부 서비스 이름은 공개 입구에서 응답하지 않는다.
-- 클러스터로 보낼 때는 내부·공개 입구 모두 클러스터 입구 하나로만 넘긴다 (2절 "k8s 위에서 도는 것").
+- 클러스터마다 kubernetes auth를 따로 두어, 각 클러스터의 ESO가 자기 권한으로만 읽는다.
+
+## 5. nginx (리버스 프록시)
+
+| VM | 수 | vCPU | RAM | Disk | 주소 | VIP | 역할 |
+|---|---:|---:|---:|---:|---|---|---|
+| `rp-core` | 2 | 2 | 2 GB | 20 GB | `10.10.20.1~2` | 서비스 `.100`, 내부 화면 `.101` | TLS 종료, 도메인별 분기, GitHub 로그인 |
+| `rp-ota` | 2 | 1 | 1 GB | 10 GB | `10.10.20.3~4` | `.102` | OTA Main, Sub 전환 |
+| `rp-cdn` | 2 | 2 | 2 GB | 10 GB | `10.10.20.5~6` | `.103` | CDN Main, Sub 전환 |
+
+| 도메인 | VIP | 도착 | 로그인 |
+|---|---|---|---|
+| `ota.orbit-labs.space` | `10.10.20.100` | OTA 서버 | API별 토큰 ([flow.md](flow.md) §5) |
+| `cdn.orbit-labs.space` | `10.10.20.100` | CDN Edge | URL 서명 |
+| `campaign.orbit-labs.space` | `10.10.20.100` | 캠페인 대시보드 | GitHub `orbit` 팀 |
+| `swagger.orbit-labs.space` | `10.10.20.100` | OTA 서버 API 문서 | GitHub `orbit` 팀 |
+| `grafana`, `kibana`, `wazuh`, `hubble` | `10.10.20.101` | 관측 화면 | 서비스별 계정. Hubble은 로그인이 없어 접속 출발지로 제한 |
+
+- 도메인은 Cloudflare DNS에 내부 주소로 등록했다(DNS only). 내부망과 팀원만 접속하며 바깥에 공개하지 않는다.
+- TLS 인증서는 Let's Encrypt 와일드카드이고 `rp-core`에서 끝난다.
+- Main에서 Sub로 넘기는 조건: 연결 실패(3초), 응답 시간 초과, `502`, `504`. CDN은 `503`도 포함한다. 10초 안에 3번 실패한 Main은 10초 동안 제외한다.
 - 펌웨어를 배포하는 CDN Edge nginx와는 다르다. Edge는 CDN 클러스터 안의 Pod다 ([flow.md](flow.md) §0).
-- 같은 호스트에 NAT 게이트웨이(iptables)가 있다 (적용 완료).
 
 ## 6. 부하 발생기
 
-| 호스트 | 기종 | CPU | RAM | 저장장치 |
-|---|---|---|---|---|
-| `io` | 홈서버 | i5-10400 (6C/12T) | 32 GB | 500 GB (RTX 3060 SUPER) |
+| 호스트 | 기종 | CPU | RAM | 저장장치 | 주소 |
+|---|---|---|---|---|---|
+| `io` | 홈서버 | i5-10400 (6C/12T) | 32 GB | 500 GB | `10.10.10.207` |
+
+- 바깥 구역에 두어 실제 차량처럼 방화벽과 리버스 프록시를 거쳐 접속한다.
+- 차량 에이전트와 k6를 실행하며, 관리는 orbit-loadtest의 앱으로 한다. Ansible 대상이 아니다.
 
 ## 7. 네트워크
 
-| 망 | 대역 | 게이트웨이 | DNS |
-|---|---|---|---|
-| 내부망 (유선) | `10.0.0.0/24` | `10.0.0.201` (astra) | 8.8.8.8, 1.1.1.1 |
-| 와이파이 | `192.168.200.0/22` | `192.168.200.1` | 8.8.8.8, 1.1.1.1 |
+| 구역 | 대역 | 두는 것 |
+|---|---|---|
+| 관리 | `10.10.0.0/24` | 물리 호스트, Vault |
+| 바깥 | `10.10.10.0/24` | 방화벽 바깥쪽, `io` |
+| 리버스 프록시 | `10.10.20.0/24` | `rp` 6대 |
+| 관측 | `10.10.30.0/24` | `log`, `metric`, `secure` |
+| OTA | `10.10.41.0/24`, `10.10.42.0/24` | OTA Main, Sub |
+| CDN | `10.10.51.0/24`, `10.10.52.0/24` | CDN Main, Sub |
+| AWS VPC | `10.20.0.0/16` | S3 엔드포인트, RDS |
 
-| 장비 | 내부망 (유선) | 와이파이 | 와이파이 예약 |
-|---|---|---|---|
-| `polaris` | `10.0.0.200` | `192.168.200.200` | 예약 |
-| `astra` | `10.0.0.201` (`br0`) | `192.168.200.201` | 예약 |
-| `sol` | `10.0.0.202` | `192.168.200.202` | 예약 |
-| `terra` | `10.0.0.203` | `192.168.200.203` | 예약 없음, 고정 |
-| `luna` | `10.0.0.204` | `192.168.200.204` | 예약 없음, 고정 |
-| `efk` | `10.0.0.205` | - | - |
-| `lgtm` | `10.0.0.206` | - | - |
-| `wazuh` | `10.0.0.207` | - | - |
+- 주소 끝자리: VM `.1`부터, VIP `.100`부터, 물리 호스트 `.200`부터, 방화벽 `.252`와 `.253`, 구역 게이트웨이(방화벽 VIP) `.254`.
+- 구역 사이의 통신은 방화벽 VIP를 거치며 허용한 것만 통과한다.
 
-- 팀원 원격 접속: Tailscale에 연결한 뒤 기기 이름 `<이름>.orbit-labs.space` 또는 내부망 주소로 SSH 접속한다. 예: `ssh <GitHub 아이디>@sol.orbit-labs.space`
-- 경로는 팀원 기기 → Tailscale → astra(subnet router, 전달만 함) → 내부망이다. astra 계정은 필요 없다.
-- `<이름>.orbit-labs.space`는 Cloudflare DNS에 내부망 주소로 등록된 이름이다 (DNS only). Cloudflare는 이름을 주소로 알려 주기만 하고 접속은 Cloudflare를 거치지 않는다.
-- Vault는 `https://10.0.0.201:8200`이다.
-- 노드의 Tailscale 이름(`<이름>-ts`)은 astra 장애 때 관리자가 쓰는 예비 접속이다. 팀원은 Tailscale 정책으로 막혀 있으므로 쓰지 않는다. 주소는 저장소에 두지 않는다.
+### 방화벽
 
-모니터링 화면은 서비스 이름(`wazuh-ui`, `kibana`, `grafana`.orbit-labs.space)으로 접속한다. 서비스 이름은 Cloudflare DNS에 astra 주소(`10.0.0.201`, DNS only)로 등록되어 있고, astra nginx가 이름을 보고 각 VM 포트로 넘긴다 (5. nginx). 기기 이름은 SSH에, 서비스 이름은 화면에만 쓴다. Tailscale 정책에서 팀원의 443은 astra 하나만 열려 있어 VM 화면에 직접 접속할 수 없다. 공개 경로는 이후 클러스터 앱(`ota`, `manager`)만 둔다.
+| VM | 수 | vCPU | RAM | Disk | 역할 |
+|---|---:|---:|---:|---:|---|
+| `fw` | 2 | 2 | 2 GB | 10 GB | NAT, 구역 사이 방화벽, AWS Site-to-Site VPN(strongSwan) |
+
+- 활성 방화벽이 멈추면 대기 방화벽이 VIP를 이어받는다. conntrackd로 연결 상태를 맞춰 두어 기존 연결도 이어받는다.
+
+### VIP
+
+| VIP | 대상 |
+|---|---|
+| `10.10.41.100`, `10.10.42.100` | OTA 클러스터 API |
+| `10.10.41.101`, `10.10.42.101` | OTA 입구. 준비된 OTA 서버 Pod가 없으면 내려놓아 `rp-ota`가 바로 Sub로 넘기게 한다 |
+| `10.10.51.100`, `10.10.52.100` | CDN 클러스터 API와 입구 |
+
+- 리버스 프록시의 VIP는 §5에 있다.
+
+### 접속
+
+- 팀원은 Tailscale로 내부망에 들어와 Vault에서 받은 SSH 인증서로 접속한다. 열리는 구역과 포트는 Tailscale 정책으로 제한한다.
+- 기기 이름은 SSH에, 서비스 도메인은 화면에만 쓴다.
+
+### AWS (관리형)
+
+| 항목 | 값 |
+|---|---|
+| 리전 | `ap-northeast-2`, 사설 서브넷 2개 |
+| S3 | 펌웨어 Origin 버킷, Vault 스냅샷 버킷. VPC 인터페이스 엔드포인트로 접근 |
+| RDS | MySQL 8.4, `db.t4g.small`, 단일 가용 영역. OTA 클러스터 대역만 접속 허용 |
+| 연결 | 방화벽과 Site-to-Site VPN |
 
 ## 8. 운영체제
 
-| 장비 | OS | 커널 | 계정 |
-|---|---|---|---|
-| `polaris` | Ubuntu 24.04 Server (Hardkernel 공식 이미지, eMMC) | Rockchip 6.1 | `orbit` |
-| `astra` | Ubuntu 24.04.5 LTS | 6.8.0-147-generic | `orbit` |
-| `sol`, `terra`, `luna` | Ubuntu 24.04.5 LTS | 6.8.0-147-generic | `orbit` |
-| `efk`, `lgtm`, `wazuh` | Ubuntu 24.04 클라우드 이미지 (cloud-init) | - | `orbit` |
+| 장비 | OS | 계정 |
+|---|---|---|
+| 물리 호스트 | Ubuntu 24.04.5 LTS | `orbit`, 팀원 개인 계정 |
+| VM | Ubuntu 24.04 클라우드 이미지 (cloud-init) | `orbit`, 팀원 개인 계정 |
+
+- 개인 계정은 Vault가 발급한 SSH 인증서로만 접속한다. 비밀번호와 등록된 공개 키로는 접속할 수 없다.

@@ -11,19 +11,22 @@
 | [orbit](https://github.com/ORBIT-CLOUD-LABS/orbit) | 요구사항·설계 문서, 실험 결과 (이 레포) |
 | [orbit-server](https://github.com/ORBIT-CLOUD-LABS/orbit-server) | OTA 서버 (Java) |
 | [orbit-vehicle-agent](https://github.com/ORBIT-CLOUD-LABS/orbit-vehicle-agent) | 차량 에이전트 (Go) |
-| [orbit-visualization](https://github.com/ORBIT-CLOUD-LABS/orbit-visualization) | 대시보드 프론트엔드 (React, Vite, TypeScript) |
-| [orbit-infrastructure](https://github.com/ORBIT-CLOUD-LABS/orbit-infrastructure) | 클러스터 구성 자동화 (Ansible) |
+| [orbit-cdn-edge](https://github.com/ORBIT-CLOUD-LABS/orbit-cdn-edge) | CDN Edge 이미지 (nginx, njs) |
+| [orbit-visualization](https://github.com/ORBIT-CLOUD-LABS/orbit-visualization) | 캠페인 대시보드 (React, Vite, TypeScript) |
+| [orbit-infrastructure](https://github.com/ORBIT-CLOUD-LABS/orbit-infrastructure) | 호스트, VM, 네트워크, 클러스터 구성 자동화 (Ansible, Terraform) |
 | [orbit-gitops](https://github.com/ORBIT-CLOUD-LABS/orbit-gitops) | 클러스터 배포 선언 (Argo CD) |
-| [orbit-observability](https://github.com/ORBIT-CLOUD-LABS/orbit-observability) | 모니터링 VM 구성, k6 부하 실험 |
+| [orbit-loadtest](https://github.com/ORBIT-CLOUD-LABS/orbit-loadtest) | 부하 시험과 장애 시험 (관리 앱, k6, 차량 에이전트 실행) |
+| [presentation](https://github.com/ORBIT-CLOUD-LABS/presentation) | 최종 발표 자료 ([보기](https://orbit-cloud-labs.github.io/presentation/)) |
 
 ## Phase2 (`docs/`)
 
 | 문서 | 내용 |
 |---|---|
 | [전체구성.md](docs/전체구성.md) | 클러스터 안팎에 무엇을 두는지 한눈에 보는 요약 |
-| [flow.md](docs/flow.md) | OTA 전체 흐름 (Edge 구성, 단계별 흐름, 인증, 협의 필요 항목) |
-| [api.md](docs/api.md) | 구현 API 목록 |
-| [infrastructure.md](docs/infrastructure.md) | 노드 스펙, 모니터링 VM, Vault, nginx 게이트웨이, 네트워크, OS |
+| [flow.md](docs/flow.md) | OTA 전체 흐름 (Edge 구성, 단계별 흐름, 카나리 배포, 인증, 정한 값) |
+| [api.md](docs/api.md) | 구현 API 목록과 오류 코드 |
+| [api-spec.md](docs/api-spec.md) | API별 요청·응답 형식 |
+| [infrastructure.md](docs/infrastructure.md) | 물리 호스트와 VM, k3s 클러스터, 모니터링, Vault, 리버스 프록시, 네트워크 |
 
 ## Phase1 기록 (`phase1(old)/`)
 
